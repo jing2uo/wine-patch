@@ -135,6 +135,11 @@ jobs:
             echo "Patched DLLs for Wine $VERSION. They fit builds of upstream Wine $VERSION, such as Flathub's org.winehq.Wine, and no other version."
             echo
             for p in patches/*.patch; do echo "- $(head -1 "$p")"; done
+            echo
+            echo "Built from $GITHUB_SHA."
           } >notes.md
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "Wine $VERSION, revision ${TAG##*-}" \
+          # No --target: GitHub answers 403 when GITHUB_TOKEN tags a commit whose
+          # workflows differ from main's, as when main moved during the build.
+          # The tag goes on main; the notes name the commit that was built.
+          gh release create "$TAG" --title "Wine $VERSION, revision ${TAG##*-}" \
             --notes-file notes.md dist/*.tar.xz dist/SHA256SUMS
