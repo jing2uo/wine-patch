@@ -1,0 +1,23 @@
+ntdll: Fail LdrAccessResource() for an entry of another module.
+
+Windows returns STATUS_INVALID_IMAGE_FORMAT for a data entry outside the
+module's resource directory. Adding its offset to the module's base anyway
+gives LoadResource() a wild pointer to return.
+
+--- a/dlls/ntdll/resource.c
++++ b/dlls/ntdll/resource.c
+@@ -321,9 +321,13 @@
+     __TRY
+     {
+         ULONG dirsize;
++        const void *root;
+ 
+-        if (!RtlImageDirectoryEntryToData( hmod, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, &dirsize ))
++        if (!(root = RtlImageDirectoryEntryToData( hmod, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, &dirsize )))
+             status = STATUS_RESOURCE_DATA_NOT_FOUND;
++        else if ((const char *)entry < (const char *)root ||
++                 (const char *)entry + sizeof(*entry) > (const char *)root + dirsize)
++            status = STATUS_INVALID_IMAGE_FORMAT;
+         else
+         {
+             if (ptr)

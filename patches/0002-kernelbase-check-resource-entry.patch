@@ -1,0 +1,23 @@
+kernelbase: Return 0 from SizeofResource() for an entry of another module.
+
+As Windows does, and as LoadResource() does with the ntdll patch.
+
+--- a/dlls/kernelbase/loader.c
++++ b/dlls/kernelbase/loader.c
+@@ -1140,7 +1140,16 @@
+  */
+ DWORD WINAPI DECLSPEC_HOTPATCH SizeofResource( HINSTANCE module, HRSRC rsrc )
+ {
++    const void *root;
++    ULONG dirsize;
++
+     if (!rsrc) return 0;
++    if (!module) module = GetModuleHandleW( 0 );
++    if (!(root = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, &dirsize )))
++        return 0;
++    if ((const char *)rsrc < (const char *)root ||
++        (const char *)rsrc + sizeof(IMAGE_RESOURCE_DATA_ENTRY) > (const char *)root + dirsize)
++        return 0;
+     return ((IMAGE_RESOURCE_DATA_ENTRY *)rsrc)->Size;
+ }
+ 

@@ -1,0 +1,138 @@
+name: build
+# Keeps a release of the patched DLLs out for every Wine that Flathub's
+# org.winehq.Wine is built from (scripts/flathub-wine.sh).
+#
+# - every day: a Wine version that has no release yet is built, tested and
+#   released, as <wine version>-<revision>.
+# - push to main: the same. revision is raised whenever the DLLs change, so
+#   merging that cuts new releases.
+# - pull_request: builds and tests for the current versions, releases nothing.
+#
+# A patch that no longer applies, or a test that fails, fails the run: GitHub
+# mails about it, and the last release stays the newest.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # to keep the schedule on
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      any: ${{ steps.plan.outputs.any }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Which Wine versions to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          targets=$(scripts/flathub-wine.sh)
+          revision=$(cat revision)
+          tags=$(git ls-remote --tags origin | sed -n 's#.*refs/tags/\([^^]*\)$#\1#p')
+          matrix='[]'
+          while read -r version url sha256; do
+            tag=$version-$revision
+            if grep -qxF "$tag" <<<"$tags"; then
+              echo "$tag is released"
+              if [ "$EVENT" != pull_request ]; then continue; fi
+              if ! git diff --quiet "$BASE...HEAD" -- patches build.sh Containerfile; then
+                echo "::error file=revision::$tag is released already: raise revision, or merging this releases nothing"
+                exit 1
+              fi
+            fi
+            matrix=$(jq -c --arg v "$version" --arg u "$url" --arg s "$sha256" --arg t "$tag" \
+              '. + [{version: $v, url: $u, sha256: $s, tag: $t}]' <<<"$matrix")
+          done <<<"$targets"
+          echo "matrix={\"include\":$matrix}" >>"$GITHUB_OUTPUT"
+          echo "any=$([ "$matrix" = '[]' ] && echo false || echo true)" >>"$GITHUB_OUTPUT"
+
+      # GitHub turns a schedule off after 60 days without a commit; enabling
+      # the workflow again starts the count over.
+      - name: Keep the schedule on
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      VERSION: ${{ matrix.version }}
+      TAG: ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        env:
+          URL: ${{ matrix.url }}
+          SHA256: ${{ matrix.sha256 }}
+        run: ./build.sh "$VERSION" "$URL" "$SHA256"
+
+      - name: Install Flathub's Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak
+          # The newest branch on this Wine version.
+          flatpak remote-add --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          for b in $(flatpak remote-ls --user --app --columns=application,branch flathub |
+              awk '$1 == "org.winehq.Wine" && $2 ~ /^stable-/ { print $2 }' | sort -rV | head -2); do
+            flatpak install --user -y --noninteractive --no-related flathub "org.winehq.Wine//$b"
+            if [ "$(flatpak run --command=wine "org.winehq.Wine//$b" --version)" = "wine-$VERSION" ]; then
+              echo "WINE_BRANCH=$b" >>"$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::no org.winehq.Wine on Flathub is Wine $VERSION (its manifest is ahead of the build?)"
+          exit 1
+
+      - name: Test
+        run: tests/run.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wine-patch-${{ matrix.tag }}
+          path: |
+            dist/*.tar.xz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Patched DLLs for Wine $VERSION. They fit builds of upstream Wine $VERSION, such as Flathub's org.winehq.Wine, and no other version."
+            echo
+            for p in patches/*.patch; do echo "- $(head -1 "$p")"; done
+          } >notes.md
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Wine $VERSION, revision ${TAG##*-}" \
+            --notes-file notes.md dist/*.tar.xz dist/SHA256SUMS
