@@ -76,6 +76,8 @@ jobs:
         run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
 
   build:
+    # Else GitHub names it after every matrix value, URL and checksum included.
+    name: Wine ${{ matrix.version }}
     needs: plan
     if: needs.plan.outputs.any == 'true'
     runs-on: ubuntu-latest
